@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { Database } from 'bun:sqlite';
-import type { Me, PopularRepo, RepoCard, RunReport, SelectedRepo, StoredRunReport, TaskOutcome } from '@idlehand/shared';
+import { TicketStore, type Me, type PopularRepo, type RepoCard, type RunReport, type SelectedRepo, type StoredRunReport, type TaskOutcome } from '@idlehand/shared';
 
 export interface UserRow {
   id: number;
@@ -227,6 +227,11 @@ export class Store {
     this.db.close();
   }
 
+  /** The ticket board, scoped to one user. */
+  tickets(userId: number): TicketStore {
+    return new TicketStore(this.db, userId);
+  }
+
   /* ---- users ---- */
 
   upsertUser(u: { id: number; login: string; name: string | null; avatarUrl: string | null; accessToken: string | null }): UserRow {
@@ -327,6 +332,7 @@ export class Store {
     const rows = this.db
       .query<RepoRow & { n: number }, [number]>(
         `SELECT r.*, COUNT(s.user_id) AS n FROM repos r JOIN selections s ON s.repo_id = r.id
+         WHERE r.private = 0
          GROUP BY r.id ORDER BY n DESC, r.stars DESC, r.full_name ASC LIMIT ?`,
       )
       .all(limit);
@@ -339,7 +345,12 @@ export class Store {
 
   /* ---- device codes ---- */
 
+  private deleteExpiredDeviceCodes(): void {
+    this.db.query('DELETE FROM device_codes WHERE expires_at < ?').run(nowIso());
+  }
+
   createDeviceCode(ttlMs: number): DeviceCodeRow {
+    this.deleteExpiredDeviceCodes();
     const deviceCode = randomHex(32);
     let userCode = randomUserCode();
     // extremely unlikely collision; retry a few times
@@ -372,9 +383,7 @@ export class Store {
   }
 
   approveDeviceCode(deviceCode: string, userId: number, label: string, ttlMs = CLI_TOKEN_TTL_MS): string {
-    const token = randomHex(32);
-    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
-    this.db.query('INSERT INTO cli_tokens (token, user_id, label, expires_at) VALUES (?, ?, ?, ?)').run(token, userId, label, expiresAt);
+    const token = this.createCliToken(userId, label, ttlMs);
     this.db
       .query('UPDATE device_codes SET status = ?, user_id = ?, token = ? WHERE device_code = ?')
       .run('approved', userId, token, deviceCode);
@@ -391,6 +400,13 @@ export class Store {
   }
 
   /* ---- cli tokens ---- */
+
+  createCliToken(userId: number, label: string, ttlMs = CLI_TOKEN_TTL_MS): string {
+    const token = randomHex(32);
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    this.db.query('INSERT INTO cli_tokens (token, user_id, label, expires_at) VALUES (?, ?, ?, ?)').run(token, userId, label, expiresAt);
+    return token;
+  }
 
   userForCliToken(token: string): UserRow | null {
     const row = this.db
@@ -419,7 +435,7 @@ export class Store {
       .get(userId, nowIso());
     const result = this.db.query<{ outcome: TaskOutcome }, [number]>(
       `SELECT outcome FROM run_reports WHERE user_id = ?
-       ORDER BY CASE WHEN outcome IN ('reviewed', 'merged', 'pr-opened', 'issues-filed') THEN 0 ELSE 1 END, id DESC LIMIT 1`,
+       ORDER BY CASE WHEN outcome IN ('reviewed', 'merged', 'closed', 'pr-opened', 'issues-filed') THEN 0 ELSE 1 END, id DESC LIMIT 1`,
     ).get(userId);
     return { cliConnected, contributionOutcome: result?.outcome ?? null };
   }
@@ -461,12 +477,12 @@ export class Store {
       .map(runReportRowToStored);
   }
 
-  listRunReportsForRepo(fullName: string, limit: number): StoredRunReport[] {
+  listRunReportsForRepo(userId: number, fullName: string, limit: number): StoredRunReport[] {
     return this.db
-      .query<RunReportRow, [string, number]>(
-        `${RUN_REPORT_SELECT} WHERE rr.repo_full_name = ? COLLATE NOCASE ORDER BY rr.created_at DESC LIMIT ?`,
+      .query<RunReportRow, [number, string, number]>(
+        `${RUN_REPORT_SELECT} WHERE rr.user_id = ? AND rr.repo_full_name = ? COLLATE NOCASE ORDER BY rr.created_at DESC LIMIT ?`,
       )
-      .all(fullName, limit)
+      .all(userId, fullName, limit)
       .map(runReportRowToStored);
   }
 }

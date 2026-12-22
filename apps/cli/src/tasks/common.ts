@@ -2,7 +2,8 @@ import type { TaskKind, TaskOutcome } from '@idlehand/shared';
 import type { Config } from '../config.ts';
 import type { IssueSummary, PrSummary, RepoInfo } from '../gh.ts';
 import type { AgentProvider } from '../providers/index.ts';
-import type { State } from '../state.ts';
+import type { State, TaskCheckpoint } from '../state.ts';
+import { Outbox } from '../outbox.ts';
 
 export interface TaskContext {
   repo: string;
@@ -15,10 +16,23 @@ export interface TaskContext {
   log: (line: string) => void;
   /** Estimated-spend stopping threshold for the provider (null = none). */
   maxBudgetUsd: number | null;
+  /** Set when this task is continuing a workspace left by a stopped run. */
+  resume?: TaskCheckpoint;
+  /** Record the workspace so a later run can continue it. */
+  saveWorkspace?: (workspace: { worktree: string; branch?: string }) => void;
+  /** Where final GitHub writes go. Missing means publish immediately. */
+  outbox?: Outbox;
+  /** Keep the worktree after a successful task so a later attempt can continue in it. */
+  keepWorkspace?: boolean;
+}
+
+const immediate = new Outbox(false);
+export function outboxOf(ctx: Pick<TaskContext, 'outbox'>): Outbox {
+  return ctx.outbox ?? immediate;
 }
 
 export type Candidate =
-  | { kind: 'review-pr'; repo: string; target: string; label: string; pr: PrSummary }
+  | { kind: 'review-pr'; repo: string; target: string; label: string; pr: PrSummary; squash?: boolean; close?: boolean; address?: boolean }
   | { kind: 'fix-issue'; repo: string; target: string; label: string; issue: IssueSummary }
   | { kind: 'review-codebase'; repo: string; target: string; label: string };
 

@@ -28,11 +28,12 @@ bun test apps/server
 
 ## Endpoints
 
-- Pages: `/`, `/login`, `/dashboard`, `/install`, `/popular`, `/cli/approve?code=…`, `/logout`
+- Pages: `/`, `/login`, `/board`, `/board/tickets/:id` (POST `/board/tickets/:id/decide`), `/repos`, `/settings` (GET/POST), `/install`, `/data`, `/popular`, `/cli/approve?code=…`, `/logout`. `/dashboard` redirects to `/board`.
 - Auth: `/auth/github`, `/auth/github/callback`, `/auth/dev` (dev only)
 - Browser API (cookie + `X-Requested-With: fetch` on mutations): `/api/me`, `/api/me/repos?page=`, `/api/selections` (GET/POST/DELETE `/:owner/:name`), `/api/repos/popular`, `/api/repos/search?q=`
 - CLI device login: `POST /api/cli/codes`, `GET /api/cli/codes/:deviceCode`
 - CLI API (`Authorization: Bearer <token>`): `/api/cli/me`, `/api/cli/repos`, `/api/cli/runs` (GET/POST)
+- CLI board API (bearer): `GET /api/cli/tickets?status=todo,review`, `GET /api/cli/tickets/keys?repo=o/r`, `POST /api/cli/tickets` `{tickets}`, `PATCH /api/cli/tickets/:id` `{patch, note?, expect?, addCost?}` (409 when `expect` does not match; the token can never set `approved`), `GET /api/cli/settings`, `GET /api/cli/usage/:provider`, `POST /api/cli/agent-runs`
 - `/healthz`
 
 ## Web UX checks
@@ -49,4 +50,4 @@ GitHub OAuth still requires your own configured OAuth app for a live sign-in tes
 The default sign-in scope remains `read:user`; the web app does not change the
 local CLI's GitHub permissions.
 
-The public `/install` guide builds the local CLI from the source repository. Dashboard setup status confirms a CLI only after it authenticates with a still-present token. Successful contribution reports complete the first-contribution step; failed, unverified, and nothing-found results have separate guidance. Refresh the dashboard after login and `idlehand doctor` or a run to update that status.
+The public `/install` guide builds the local CLI from the source repository. The board's setup checklist confirms a CLI only after it authenticates with a still-present token. Successful contribution reports complete the first-contribution step; failed, unverified, and nothing-found results have separate guidance. Refresh the board after login and `idlehand doctor` or a run to update that status.

@@ -48,6 +48,12 @@ export interface DeviceCodeStart {
   interval: number;
 }
 
+/** CLI session issued after a GitHub token check. The GitHub token itself is not returned. */
+export interface CliGitHubLogin {
+  token: string;
+  login: string;
+}
+
 export type DeviceCodePoll =
   | { status: 'pending' }
   | { status: 'approved'; token: string; login: string }
@@ -63,6 +69,7 @@ export type Provider = (typeof PROVIDERS)[number];
 export type TaskOutcome =
   | 'reviewed' // a PR review was posted
   | 'merged' // PR reviewed and merged
+  | 'closed' // PR reviewed and closed
   | 'pr-opened' // a fix PR was opened for an issue
   | 'issues-filed' // codebase review produced verified issues
   | 'nothing-found' // task ran, found nothing actionable

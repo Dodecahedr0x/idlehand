@@ -5,7 +5,10 @@ import { DEFAULT_CONFIG, getConfigValue, loadConfig, redactConfig, saveConfig, s
 import { State } from './state.ts';
 import { ServerClient, ServerError } from './server.ts';
 import { makeProvider, providerBudgetError } from './providers/index.ts';
-import { Scheduler } from './scheduler.ts';
+import { Scheduler, type Runner } from './scheduler.ts';
+import { Pipeline } from './pipeline.ts';
+import { LocalBoard, RemoteBoard, type Board } from './board.ts';
+import { BOARD_COLUMNS, describeAction, type HumanDecision } from '@idlehand/shared';
 import { attachJson, attachPlain } from './ui/plain.ts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -58,35 +61,28 @@ const taskKinds = (value: string): TaskKind[] => {
 
 program
   .command('login')
-  .description('Connect this machine to your Idlehand account (device-style flow in the browser)')
+  .description('Connect this machine with the GitHub account already signed in to gh')
   .option('--server <url>', 'Idlehand server URL', undefined)
-  .option('--no-open', 'do not try to open the browser')
-  .action(async (opts: { server?: string; open: boolean }) => {
+  .option('--browser', 'approve in a browser instead of using the signed-in GitHub CLI')
+  .option('--no-open', 'with --browser, do not try to open the browser')
+  .action(async (opts: { server?: string; browser?: boolean; open: boolean }) => {
     try { await ensureGhAuth(); } catch (e) { return fail((e as Error).message); }
     const cfg = loadConfig();
     if (opts.server) cfg.server.url = opts.server;
     const client = new ServerClient(cfg.server.url);
-    let start;
-    try { start = await client.startDeviceCode(); } catch (e) { return fail(`${(e as Error).message}. Is the server running at ${cfg.server.url}? Use --server <url>.`); }
-    if (wantsJson()) out({ type: 'device-code', ...start });
-    else {
-      console.log(`\nOpen this page and approve the code  ${start.userCode}\n\n  ${start.verificationUrl}\n`);
-      if (opts.open) await openBrowser(start.verificationUrl);
-      console.log('waiting for approval…');
+    if (opts.browser) return loginInBrowser(client, cfg, opts.open);
+    const github = await exec(['gh', 'auth', 'token'], { timeoutMs: 20_000 });
+    const githubToken = github.stdout.trim();
+    if (github.code !== 0 || !githubToken) return fail('could not read the GitHub CLI token. Run this command again.');
+    let session;
+    try { session = await client.loginWithGitHub(githubToken); } catch (e) {
+      const err = e as ServerError;
+      if (err.status === 401) return fail(err.message);
+      if (err.status === 404) return fail('this server does not accept a GitHub CLI login yet. Update the server, or run idlehand login --browser.');
+      return fail(`${err.message}. Is the server running at ${cfg.server.url}? Use --server <url>.`);
     }
-    const deadline = Date.parse(start.expiresAt);
-    while (Date.now() < deadline) {
-      await Bun.sleep(Math.max(2, start.interval) * 1000);
-      let poll;
-      try { poll = await client.pollDeviceCode(start.deviceCode); } catch (e) { if ((e as ServerError).status === 404) return fail('code was consumed or expired; run login again'); continue; }
-      if (poll.status === 'approved') {
-        cfg.server.token = poll.token; cfg.server.login = poll.login; saveConfig(cfg);
-        return out(wantsJson() ? { type: 'logged-in', login: poll.login, server: cfg.server.url } : `✓ logged in as ${poll.login} (saved to ${CONFIG_PATH})`);
-      }
-      if (poll.status === 'denied') return fail('approval was denied in the browser');
-      if (poll.status === 'expired') break;
-    }
-    fail('the code expired before it was approved; run login again');
+    cfg.server.token = session.token; cfg.server.login = session.login; saveConfig(cfg);
+    return out(wantsJson() ? { type: 'logged-in', login: session.login, server: cfg.server.url } : `✓ logged in as ${session.login} (saved to ${CONFIG_PATH})`);
   });
 
 program.command('logout').description('Forget the server token on this machine').action(() => {
@@ -194,7 +190,7 @@ program
 
 program
   .command('run')
-  .description('Spend the budget until it is spent: review PRs, then open issues, then hunt for bugs')
+  .description('Work the board until the budget or a limit is reached: new PRs, issues and codebase reviews become tickets that agents triage, prioritize, implement and review, and you approve before anything is published')
   .option('-b, --budget <budget>', "e.g. '$5', '10%', '3 tasks', '45m', 'remaining' (default from config)")
   .addOption(new Option('-p, --provider <name>', 'agent to use (default from config)').choices([...PROVIDERS]))
   .option('-r, --repo <owner/name...>', 'only these repos (otherwise: your selections + local repos)', (value: string, previous: string[] = []) => [...previous, repoName(value)])
@@ -208,6 +204,7 @@ program
   .option('--no-continuous', 'one pass through the current queue, then stop')
   .option('--dry-run', 'plan only, spend nothing')
   .option('--no-report', 'do not send run reports to the server')
+  .option('--direct', 'skip the board: publish each result to GitHub without waiting for your approval')
   .addHelpText('after', `
 Examples:
   idlehand run --dry-run --repo honojs/hono
@@ -219,12 +216,14 @@ Examples:
   idlehand run --provider claude --budget 10%   Requires subscription.monthlyUsd
   idlehand run --json --budget 45m > run.jsonl
 
-Ctrl+C or q in the dashboard stops after the running tasks finish.
+The dashboard lists what is running on each repo. ↑↓ selects a task, enter shows only its logs, esc returns. Ctrl+C or q stops the run. Tasks already in progress resume on the next idlehand run.
 Claude dollar thresholds can overshoot during in-flight calls. Codex and the Cursor CLI have no dollar cap.
-A run keeps scanning until the budget is spent. Up to 4 tasks run at once (--jobs), each in its own worktree, including several tasks on the same repo. A dollar budget can overshoot by the tasks already running. It ignores author and does not wait between tasks. --no-continuous makes one pass and then stops. --once stops after one task.
+A run keeps scanning until the budget is spent. Up to 4 tasks run at once (--jobs), each in its own worktree, including several tasks on the same repo. Free slots scan for more work immediately. With nothing new to start, the run scans again every 15 seconds. A dollar budget can overshoot by the tasks already running. It ignores author and does not wait between tasks. --no-continuous makes one pass and then stops. --once stops after one task.
 A run signs in to the GitHub CLI if needed. Dry runs do not need an agent CLI or change saved task records.
-Press Ctrl+C to stop when the queue is idle. An idle dollar budget does not end the run.`)
-  .action(async (opts: { budget?: string; provider?: string; repo?: string[]; only?: TaskKind[]; once?: boolean; jobs?: number; continuous?: boolean; dryRun?: boolean; report: boolean }) => {
+Press Ctrl+C to stop when the queue is idle. An idle dollar budget does not end the run.
+The board lives on the web service when you are logged in (idlehand login), otherwise on this machine (idlehand board). Nothing reaches GitHub until you approve a ticket in Your review; --direct skips the board and publishes as before.
+Every agent run is recorded with its cost. No agent starts past the daily or weekly limit set for the provider (default $3 a day, $20 a week).`)
+  .action(async (opts: { budget?: string; provider?: string; repo?: string[]; only?: TaskKind[]; once?: boolean; jobs?: number; continuous?: boolean; dryRun?: boolean; report: boolean; direct?: boolean }, cmd: Command) => {
     const cfg = loadConfig();
     let budget;
     try { budget = parseBudget(opts.budget ?? cfg.budget); } catch (e) { return fail((e as Error).message); }
@@ -247,7 +246,12 @@ Press Ctrl+C to stop when the queue is idle. An idle dollar budget does not end 
 
     const state = new State();
     const server = cfg.server.token && opts.report ? new ServerClient(cfg.server.url, cfg.server.token) : null;
-    const scheduler = new Scheduler({ repos: list, budget, cfg, provider, state, only, once: opts.once, jobs: opts.jobs, continuous: opts.continuous, dryRun: opts.dryRun, report: server ? (r) => server.report(r).then(() => {}) : undefined });
+    const report = server ? (r: Parameters<NonNullable<ConstructorParameters<typeof Scheduler>[0]['report']>>[0]) => server.report(r).then(() => {}) : undefined;
+    // On the board, --jobs only overrides the capacity setting when given explicitly.
+    const jobs = cmd.getOptionValueSource('jobs') === 'cli' ? opts.jobs : undefined;
+    const scheduler: Runner = opts.direct
+      ? new Scheduler({ repos: list, budget, cfg, provider, state, only, once: opts.once, jobs: opts.jobs, continuous: opts.continuous, dryRun: opts.dryRun, report })
+      : new Pipeline({ repos: list, budget, cfg, provider, state, board: openBoard(cfg, state), only, once: opts.once, jobs, continuous: opts.continuous, dryRun: opts.dryRun, report });
 
     const tui = process.stdin.isTTY && process.stdout.isTTY && !program.opts().plain && !wantsJson();
     let exitCode = 0;
@@ -303,6 +307,74 @@ program
     for (const t of recent) console.log(`  ${t.started_at.slice(0, 16).replace('T', ' ')}  ${t.outcome.padEnd(13)} ${t.kind.padEnd(16)} ${t.repo} ${t.target}${t.url ? `  ${t.url}` : ''}  ${formatCost(t.cost_usd, !!t.cost_estimated, !!t.cost_unknown)}`);
   });
 
+
+function openBoard(cfg: ReturnType<typeof loadConfig>, state: State): Board {
+  return cfg.server.token ? new RemoteBoard(new ServerClient(cfg.server.url, cfg.server.token)) : new LocalBoard(state.db);
+}
+
+const boardCmd = program.command('board').description('The ticket board: on the web service when logged in, otherwise on this machine');
+boardCmd.command('list', { isDefault: true }).description('Show tickets by column').action(async () => {
+  const cfg = loadConfig();
+  const state = new State();
+  try {
+    const board = openBoard(cfg, state);
+    const tickets = await board.list();
+    if (wantsJson()) return out(tickets);
+    console.log(`board on ${board.where}${cfg.server.token ? ` · open ${cfg.server.url.replace(/\/+$/, '')}/board` : ''}`);
+    for (const col of BOARD_COLUMNS) {
+      const inCol = tickets.filter((t) => col.statuses.includes(t.status));
+      if (!inCol.length) continue;
+      console.log(`\n${col.title} (${inCol.length})`);
+      for (const t of inCol.slice(0, col.key === 'done' ? 10 : 50)) {
+        console.log(`  #${String(t.id).padEnd(4)} ${t.repo}  ${t.title}${t.status === 'approved' ? '  [publishing]' : t.status === 'canceled' ? '  [canceled]' : ''}  ${formatCost(t.costUsd, false)}`);
+        if (t.status === 'human_review') for (const a of t.actions) console.log(`         → ${describeAction(a)}`);
+      }
+    }
+  } finally {
+    state.close();
+  }
+});
+for (const [name, decision, help] of [
+  ['approve', 'approve', 'Approve a ticket in Your review; the next run publishes it'],
+  ['changes', 'changes', 'Send a ticket in Your review back to Todo with your comment'],
+  ['cancel', 'cancel', 'Cancel a ticket; the next run closes its draft reservation'],
+] as [string, HumanDecision, string][]) {
+  boardCmd.command(name).argument('<id>', 'ticket number').argument('[comment...]', 'your note on the ticket').description(help).action((id: string, words: string[] = []) => {
+    const cfg = loadConfig();
+    if (cfg.server.token) return fail(`your board is on the web service; decide there: ${cfg.server.url.replace(/\/+$/, '')}/board/tickets/${id}`);
+    const comment = words.join(' ').trim();
+    if (decision === 'changes' && !comment) return fail('say what to change, for example: idlehand board changes 12 add a regression test');
+    const state = new State();
+    try {
+      const t = new LocalBoard(state.db).decide(Number(id), decision, comment);
+      if (!t) return fail(`ticket #${id} is missing or not waiting for that decision`);
+      out(wantsJson() ? t : `#${t.id} → ${t.status}`);
+    } finally {
+      state.close();
+    }
+  });
+}
+boardCmd.command('settings').description('Show or change the local board settings: standing instructions, limits, capacity')
+  .option('--set <json>', 'merge JSON, e.g. \'{"limits":{"claude":{"dailyUsd":3,"weeklyUsd":20}},"instructions":{"triage":"Only bugs."}}\'')
+  .action((opts: { set?: string }) => {
+    const cfg = loadConfig();
+    if (cfg.server.token) return fail(`your board is on the web service; change settings there: ${cfg.server.url.replace(/\/+$/, '')}/settings`);
+    const state = new State();
+    try {
+      const store = new LocalBoard(state.db).store;
+      if (opts.set) {
+        let patch: Record<string, unknown>;
+        try { patch = JSON.parse(opts.set); } catch { return fail('--set expects JSON'); }
+        const cur = store.settings();
+        store.saveSettings({ ...cur, ...patch, instructions: { ...cur.instructions, ...(patch.instructions as object) }, limits: { ...cur.limits, ...(patch.limits as object) } });
+      }
+      const settings = store.settings();
+      out(wantsJson() ? settings : { ...settings, usage: (['claude', 'codex', 'cursor'] as const).map((p) => store.usage(p)) });
+    } finally {
+      state.close();
+    }
+  });
+
 program.command('doctor').description('Check gh, the agent CLIs, and the server connection').action(async () => {
   const cfg = loadConfig();
   const checks: { name: string; ok: boolean; detail: string }[] = [];
@@ -351,6 +423,30 @@ async function resolveRepos(cfg: ReturnType<typeof loadConfig>, explicit: string
   }
   for (const r of cfg.repos) if (!seen.has(r)) { seen.add(r); list.push({ repo: r, source: 'local' }); }
   return list;
+}
+
+async function loginInBrowser(client: ServerClient, cfg: ReturnType<typeof loadConfig>, open: boolean) {
+  let start;
+  try { start = await client.startDeviceCode(); } catch (e) { return fail(`${(e as Error).message}. Is the server running at ${cfg.server.url}? Use --server <url>.`); }
+  if (wantsJson()) out({ type: 'device-code', ...start });
+  else {
+    console.log(`\nOpen this page and approve the code  ${start.userCode}\n\n  ${start.verificationUrl}\n`);
+    if (open) await openBrowser(start.verificationUrl);
+    console.log('waiting for approval…');
+  }
+  const deadline = Date.parse(start.expiresAt);
+  while (Date.now() < deadline) {
+    await Bun.sleep(Math.max(2, start.interval) * 1000);
+    let poll;
+    try { poll = await client.pollDeviceCode(start.deviceCode); } catch (e) { if ((e as ServerError).status === 404) return fail('code was consumed or expired; run login again'); continue; }
+    if (poll.status === 'approved') {
+      cfg.server.token = poll.token; cfg.server.login = poll.login; saveConfig(cfg);
+      return out(wantsJson() ? { type: 'logged-in', login: poll.login, server: cfg.server.url } : `✓ logged in as ${poll.login} (saved to ${CONFIG_PATH})`);
+    }
+    if (poll.status === 'denied') return fail('approval was denied in the browser');
+    if (poll.status === 'expired') break;
+  }
+  fail('the code expired before it was approved; run login again');
 }
 
 async function openBrowser(url: string) {
