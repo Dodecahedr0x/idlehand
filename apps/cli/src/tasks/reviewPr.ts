@@ -1,12 +1,12 @@
 import { existsSync } from 'node:fs';
 import { attachWorktree, commitAll, ensureBase, fetchPrRef, hasChanges, makeWorktree, pushBranch } from '../workspace.ts';
 import { isStopped } from '../shell.ts';
-import { authToken, changesMarker, ciStatus, closePr, commentOnIssue, currentGithubUser, githubCommitIdentity, mergePr, postPrReview, prDetail, prDiff, squashMarker, type PrDetail, type PrSummary } from '../gh.ts';
+import { authToken, changesMarker, ciStatus, currentGithubUser, githubCommitIdentity, prDetail, prDiff, squashMarker, type PrDetail, type PrSummary } from '../gh.ts';
 import { commandLooksSafe, verify } from '../verify.ts';
 import { ADDRESS_PR_SCHEMA, REVIEW_PR_SCHEMA } from './schemas.ts';
 import { addressPrPrompt, reviewPrPrompt } from './prompts.ts';
 import { considerFailureIssue } from './failureIssue.ts';
-import { FOOTER, MARKER, type TaskContext, type TaskResult } from './common.ts';
+import { FOOTER, MARKER, outboxOf, type TaskContext, type TaskResult } from './common.ts';
 
 function held(title: string, labels: { name: string }[]): boolean {
   return /\bWIP\b|\[wip\]|do not merge/i.test(title) || labels.some((l) => /do.?not.?merge|wip|hold/i.test(l.name));
@@ -180,19 +180,20 @@ export async function reviewPr(ctx: TaskContext, prSummary: PrSummary): Promise<
       ctx.log(checks === 'pending' ? 'CI is still running; a later pass will squash this pull request once it is green' : 'marked for squash once GitHub reports the pull request mergeable');
     }
     const event = verdict === 'approve' ? 'APPROVE' : verdict === 'request_changes' ? 'REQUEST_CHANGES' : 'COMMENT';
-    const url = await postPrReview(ctx.repo, pr.number, event, body, inline);
-    ctx.log(`posted ${event.toLowerCase()} review ${url}`);
+    const outbox = outboxOf(ctx);
+    const url = (await outbox.do({ op: 'review', repo: ctx.repo, number: pr.number, event, body, inline })) ?? pr.url;
+    ctx.log(outbox.deferred ? `held: ${event.toLowerCase()} review, posted once approved` : `posted ${event.toLowerCase()} review ${url}`);
 
     if (decision === 'merge' && fresh) {
-      ctx.log(`merging with ${ctx.cfg.policy.mergeMethod}…`);
-      await mergePr(ctx.repo, pr.number, ctx.cfg.policy.mergeMethod);
-      return done('merged', `Approved and merged (${ctx.cfg.policy.mergeMethod}). ${out.summary.slice(0, 600)}`, run, url);
+      ctx.log(`${outbox.deferred ? 'held: merge' : 'merging'} with ${ctx.cfg.policy.mergeMethod}…`);
+      await outbox.do({ op: 'merge', repo: ctx.repo, number: pr.number, method: ctx.cfg.policy.mergeMethod, expectHead: fresh.headRefOid });
+      return done('merged', `Approved and ${outbox.deferred ? 'ready to merge' : 'merged'} (${ctx.cfg.policy.mergeMethod}). ${out.summary.slice(0, 600)}`, run, url);
     }
     if (decision === 'close' && fresh) {
       const reason = out.solution === 'dangerous' ? 'the solution is dangerous' : out.solution === 'bad' ? 'the solution is bad' : 'CI failed';
-      ctx.log(`closing PR #${pr.number}: ${reason}`);
-      await closePr(ctx.repo, pr.number, `Closing: ${reason}.\n\n${out.summary.trim()}`);
-      return done('closed', `Closed PR #${pr.number}: ${reason}. ${out.summary.slice(0, 600)}`, run, url);
+      ctx.log(`${outbox.deferred ? 'held: close' : 'closing'} PR #${pr.number}: ${reason}`);
+      await outbox.do({ op: 'close-pr', repo: ctx.repo, number: pr.number, body: `Closing: ${reason}.\n\n${out.summary.trim()}` });
+      return done('closed', `${outbox.deferred ? 'Close' : 'Closed'} PR #${pr.number}: ${reason}. ${out.summary.slice(0, 600)}`, run, url);
     }
     if (fresh) ctx.log(`leaving PR #${pr.number} open: ${decision}`);
     return done('reviewed', `${verdict}: ${out.summary.slice(0, 800)}`, run, url);
@@ -219,7 +220,7 @@ export async function squashReadyPr(ctx: TaskContext, pr: PrSummary): Promise<Ta
   if (ciStatus(fresh.statusCheckRollup) !== 'green') return done('nothing-found', 'CI is not green');
   if (fresh.mergeable !== 'MERGEABLE') return done('failed', `not squashable yet: ${fresh.mergeable}`);
   ctx.log(`squashing PR #${pr.number} (${ctx.cfg.policy.mergeMethod})`);
-  await mergePr(ctx.repo, pr.number, ctx.cfg.policy.mergeMethod);
+  await outboxOf(ctx).do({ op: 'merge', repo: ctx.repo, number: pr.number, method: ctx.cfg.policy.mergeMethod, expectHead: fresh.headRefOid });
   return done('merged', `Squashed PR #${pr.number} (${ctx.cfg.policy.mergeMethod}) once CI was green.`, fresh.url);
 }
 
@@ -233,12 +234,12 @@ export async function closeFailedPr(ctx: TaskContext, pr: PrSummary): Promise<Ta
   const status = ciStatus(fresh.statusCheckRollup);
   if ((status === 'green' || status === 'none') && fresh.mergeable === 'MERGEABLE' && !held(fresh.title, pr.labels)) {
     ctx.log(`squashing PR #${pr.number} (${ctx.cfg.policy.mergeMethod})`);
-    await mergePr(ctx.repo, pr.number, ctx.cfg.policy.mergeMethod);
+    await outboxOf(ctx).do({ op: 'merge', repo: ctx.repo, number: pr.number, method: ctx.cfg.policy.mergeMethod, expectHead: fresh.headRefOid });
     return done('merged', `Squashed PR #${pr.number} (${ctx.cfg.policy.mergeMethod}) once CI was green.`, fresh.url);
   }
   if (status === 'pending') return done('nothing-found', 'CI is still running');
   ctx.log(`closing PR #${pr.number}`);
-  await closePr(ctx.repo, pr.number, `Closing: CI failed on \`${fresh.headRefOid.slice(0, 7)}\`.`);
+  await outboxOf(ctx).do({ op: 'close-pr', repo: ctx.repo, number: pr.number, body: `Closing: CI failed on \`${fresh.headRefOid.slice(0, 7)}\`.` });
   return done('closed', `Closed PR #${pr.number} because CI failed.`, fresh.url);
 }
 
@@ -298,7 +299,7 @@ export async function addressPrComments(ctx: TaskContext, prSummary: PrSummary):
     ctx.log(`pushing ${pr.headRefName} to ${target}…`);
     await pushBranch(wt.path, target, pr.headRefName, await authToken(), { expect: pr.headRefOid });
     const body = `${MARKER('address', `${pr.number}:${sha.slice(0, 7)}`)}${out.summary.trim()}${FOOTER('Comment')}`;
-    const url = await commentOnIssue(ctx.repo, pr.number, body);
+    const url = (await outboxOf(ctx).do({ op: 'comment', repo: ctx.repo, number: pr.number, body })) ?? pr.url;
     ctx.log(`addressed comments on #${pr.number}`);
     return done('reviewed', `Addressed comments on #${pr.number}. ${out.summary.slice(0, 600)}`, run, url);
   } catch (e) {

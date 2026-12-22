@@ -10,13 +10,28 @@ idlehand run --provider claude --budget '$5' # five-dollar estimated-spend thres
 idlehand run --budget remaining  # keep going until the provider says stop
 ```
 
-## What a run does, in priority order
+## The board
+
+Idlehand works like a Linear board. Nothing reaches GitHub until you approve it.
+
+| Column | Who moves it |
+| --- | --- |
+| **Backlog** | Data sources: open pull requests, open issues, and periodic codebase reviews on your included repos each become a ticket. |
+| **Todo** | A **triage** agent rewrites each backlog ticket so it makes sense and accepts it, or cancels it. A **prioritizer** agent orders the column. |
+| **In progress** | When there is capacity, an **implementer** agent takes the top ticket: it reviews the pull request, fixes the issue on a draft pull request that reserves it, or hunts for bugs. Its final GitHub writes (marking the fix ready, posting the review, merging, filing issues) are held on the ticket. |
+| **Agent review** | A **reviewer** agent checks the result. It sends the ticket back to Todo with the requested changes written into the ticket, so the next implementer continues from there, or passes it on. After three attempts the ticket comes to you either way. |
+| **Your review** | You read the held actions and approve, request changes (back to Todo with your comment), or cancel (the draft reservation is closed). |
+| **Done** | Approved tickets are published by the runner on its next pass. |
+
+The board lives on the web service when you are logged in (`/board`, with `/settings` for standing instructions per agent, spending limits, and capacity). Without the web service it lives on your machine: `idlehand board`, `idlehand board approve 12`, `idlehand board changes 12 add a regression test`, `idlehand board settings`.
+
+Every agent run, including triage, prioritizing and reviews, is recorded with its cost against the subscription that ran it. No agent starts once that subscription's rolling 24-hour or 7-day spending reaches its limit (default $3 a day and $20 a week). Claude Code gets the remaining amount as a hard stopping threshold, split between agents running at once; Codex and the Cursor CLI report tokens, so their limits are checked between runs from estimates.
+
+`idlehand run --direct` skips the board and publishes each verified result immediately, in this order:
 
 1. **Finish open pull requests.** This happens before issues or a codebase review. The runner reviews a pull request, then merges it with `policy.mergeMethod` (`squash` by default) when the account has push rights, the review is safe, tests pass, and CI is green or absent. A pull request the account opened that is not safe to merge is closed. CI that is still running waits, and a failed check closes it. Set `policy.merge never` to only review.
 2. **Work open issues.** Opens a draft pull request first, so other agents skip the issue, then reproduces it, fixes it on that branch, and marks the pull request ready after the fix is verified. If the attempt does not produce a verified fix, the draft is closed. If the account cannot push, it pushes to a fork.
 3. **Review the codebase** for real, reproducible defects and files them as issues. A run keeps scanning until the budget is spent. `--no-continuous` makes one pass, and then waits 72 hours before reviewing that codebase again.
-
-Dollar and percent budgets use Claude Code's native spending threshold, passing the exact remaining amount without rounding it up. In-flight calls can overshoot; leave headroom. Codex and the Cursor CLI cannot enforce a dollar threshold, so Idlehand refuses dollar and percent budgets before starting them. Choose an explicit task, time, or `remaining` budget to use either one without a dollar cap.
 
 ## No hallucinated issues
 
@@ -70,15 +85,19 @@ idlehand login [--server URL]        connect this machine to your account; signs
 idlehand logout
 idlehand config show|get|set|keys    settings live in ~/.idlehand/config.json
 idlehand repos [list|add|remove]     selections from the server plus local repos
-idlehand run [options]               spend the budget
+idlehand run [options]               work the board until the budget or a limit is reached
     -b, --budget   '$10' | '10%' | '3 tasks' | '45m' | 'remaining'
     -p, --provider claude | codex | cursor
     -r, --repo     owner/name ...      restrict this run
     --only         review-pr,fix-issue,review-codebase
     --once           stop after one task
-    -j, --jobs       tasks to run at once (default 4); each gets its own worktree
+    -j, --jobs       agents at once (board: the capacity setting, default 2; --direct: 4); each gets its own worktree
     --no-continuous  one pass through the current queue, then stop
     --dry-run        plan only
+    --direct         skip the board and publish without your approval
+idlehand board [list]                tickets by column (web service when logged in, else local)
+idlehand board approve|changes|cancel <id> [comment]   decide a local ticket
+idlehand board settings [--set JSON] local standing instructions, limits, capacity
 idlehand status [--limit 15]         spend this month and recent tasks (-n also works)
 idlehand doctor                      environment checks
 ```

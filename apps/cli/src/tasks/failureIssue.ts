@@ -1,11 +1,11 @@
 /** When an agent run fails, decide whether that failure is a reproducible defect. One follow-up, no retry. */
 import type { AgentRunResult } from '../providers/types.ts';
-import { createIssue, ensureLabel, issueBodies } from '../gh.ts';
+import { ensureLabel, issueBodies } from '../gh.ts';
 import { headSha, makeWorktree } from '../workspace.ts';
 import { commandLooksSafe, similarTitle, verify } from '../verify.ts';
 import { CODEBASE_REVIEW_SCHEMA } from './schemas.ts';
 import { failureIssuePrompt } from './prompts.ts';
-import { FOOTER, MARKER, fmtCmd, fmtOut, type TaskContext } from './common.ts';
+import { FOOTER, MARKER, fmtCmd, fmtOut, outboxOf, type TaskContext } from './common.ts';
 
 export interface IssueFinding {
   title: string;
@@ -24,7 +24,7 @@ export function agentFailureCanBeConsidered(run: { exhausted: boolean; costUnkno
 }
 
 export async function fileVerifiedFindings(
-  ctx: Pick<TaskContext, 'repo' | 'cfg' | 'log'>,
+  ctx: Pick<TaskContext, 'repo' | 'cfg' | 'log' | 'outbox'>,
   findings: IssueFinding[],
   existing: { title: string }[],
   cleanPath: string,
@@ -49,7 +49,7 @@ export async function fileVerifiedFindings(
       continue;
     }
     ctx.log(`✓ reproduced (exit ${v.exitCode})`);
-    if (labelOk == null) labelOk = await ensureLabel(ctx.repo, 'idlehand', '6f42c1', 'Filed by an Idlehand node after re-verifying the reproduction');
+    if (labelOk == null) labelOk = outboxOf(ctx).deferred ? true : await ensureLabel(ctx.repo, 'idlehand', '6f42c1', 'Filed by an Idlehand node after re-verifying the reproduction');
     const body = [
       MARKER('issue', sha.slice(0, 7)),
       f.body.trim(),
@@ -64,9 +64,10 @@ export async function fileVerifiedFindings(
       `Severity: **${f.severity}**`,
       FOOTER('Filed'),
     ].join('\n');
-    const url = await createIssue(ctx.repo, f.title, body, labelOk ? ['idlehand'] : []);
-    filed.push(url);
-    ctx.log(`filed ${url}`);
+    const outbox = outboxOf(ctx);
+    const url = await outbox.do({ op: 'create-issue', repo: ctx.repo, title: f.title, body, labels: labelOk ? ['idlehand'] : [] });
+    filed.push(url ?? f.title);
+    ctx.log(url ? `filed ${url}` : `held: file "${f.title}" once approved`);
   }
   return { filed, rejected, infrastructureFailed };
 }

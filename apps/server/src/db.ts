@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import type { Me, PopularRepo, RepoCard, RunReport, SelectedRepo, StoredRunReport, TaskOutcome } from '@idlehand/shared';
+import { TicketStore, type Me, type PopularRepo, type RepoCard, type RunReport, type SelectedRepo, type StoredRunReport, type TaskOutcome } from '@idlehand/shared';
 
 export interface UserRow {
   id: number;
@@ -159,6 +159,11 @@ export class Store {
 
   close(): void {
     this.db.close();
+  }
+
+  /** The ticket board, scoped to one user. */
+  tickets(userId: number): TicketStore {
+    return new TicketStore(this.db, userId);
   }
 
   /* ---- users ---- */

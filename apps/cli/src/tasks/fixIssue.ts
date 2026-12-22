@@ -2,12 +2,12 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensureBase, headSha, makeWorktree, attachWorktree, hasChanges, stageChanges, stageForced, commitAll, pushBranch, diffStat } from '../workspace.ts';
 import { isStopped } from '../shell.ts';
-import { authToken, commentOnIssue, closeIssue, createPr, currentGithubUser, editPr, forkRepo, githubCommitIdentity, markPrReady, openPrForBranch, closePr, type IssueSummary } from '../gh.ts';
+import { authToken, createPr, currentGithubUser, forkRepo, githubCommitIdentity, openPrForBranch, closePr, type IssueSummary } from '../gh.ts';
 import { commandLooksSafe, verify } from '../verify.ts';
 import { FIX_ISSUE_SCHEMA } from './schemas.ts';
 import { fixIssuePrompt } from './prompts.ts';
 import { considerFailureIssue } from './failureIssue.ts';
-import { FOOTER, MARKER, fmtCmd, fmtOut, type TaskContext, type TaskResult } from './common.ts';
+import { FOOTER, MARKER, fmtCmd, fmtOut, outboxOf, type TaskContext, type TaskResult } from './common.ts';
 
 const CLAIM_FILE = '.github/idlehand-claim';
 
@@ -36,6 +36,7 @@ export async function fixIssue(ctx: TaskContext, issue: IssueSummary): Promise<T
   let paused = false;
   let claim: { number: number; url: string } | null = null;
   let keepClaim = false;
+  let keepWorkspace = false;
   const done = (outcome: TaskResult['outcome'], summary: string, run?: { costUsd: number; costEstimated: boolean; exhausted: boolean }, url: string | null = null): TaskResult =>
     ({ kind, outcome, url, summary, costUsd: run?.costUsd ?? 0, costEstimated: run?.costEstimated ?? false, durationMs: Date.now() - started, exhausted: run?.exhausted ?? false });
   const canPush = !!ctx.info.permissions?.push;
@@ -107,22 +108,16 @@ export async function fixIssue(ctx: TaskContext, issue: IssueSummary): Promise<T
     }
     const out = run.output as FixOutput;
 
+    const outbox = outboxOf(ctx);
     const explain = async (text: string): Promise<string | null> => {
       const body = `${MARKER('issue-close', String(issue.number))}${text.trim()}${FOOTER('Closed')}`;
       try {
-        await closeIssue(ctx.repo, issue.number, body);
-        ctx.log(`closed #${issue.number}`);
+        await outbox.do({ op: 'close-issue', repo: ctx.repo, number: issue.number, body });
+        ctx.log(outbox.deferred ? `held: close #${issue.number} once approved` : `closed #${issue.number}`);
         return issue.url;
       } catch (e) {
-        ctx.log(`could not close #${issue.number}: ${(e as Error).message.split('\n')[0]}`);
-        try {
-          await commentOnIssue(ctx.repo, issue.number, body);
-          ctx.log(`commented on #${issue.number}`);
-          return issue.url;
-        } catch (err) {
-          ctx.log(`comment failed: ${(err as Error).message.split('\n')[0]}`);
-          return null;
-        }
+        ctx.log(`could not close or comment on #${issue.number}: ${(e as Error).message.split('\n')[0]}`);
+        return null;
       }
     };
 
@@ -135,7 +130,7 @@ export async function fixIssue(ctx: TaskContext, issue: IssueSummary): Promise<T
       }
       if (ctx.cfg.policy.commentOnIssues && out.status === 'needs_info') {
         const body = `${MARKER('issue-comment', String(issue.number))}I took a look at this and could not turn it into a fix yet (**needs info**).\n\n${out.notes.trim()}\n\n${out.reproduction?.command ? `What I tried:\n${fmtCmd(out.reproduction.command)}` : ''}${FOOTER('Comment')}`;
-        await commentOnIssue(ctx.repo, issue.number, body).catch((e) => ctx.log(`comment failed: ${(e as Error).message}`));
+        await outbox.do({ op: 'comment', repo: ctx.repo, number: issue.number, body }).catch((e) => ctx.log(`comment failed: ${(e as Error).message}`));
       }
       return done('nothing-found', `${out.status}: ${out.notes}`.slice(0, 1000), run);
     }
@@ -213,10 +208,12 @@ export async function fixIssue(ctx: TaskContext, issue: IssueSummary): Promise<T
       FOOTER('Opened'),
     ].join('\n');
     if (!claim) throw new Error('fix finished without a claim pull request');
-    await editPr(ctx.repo, claim.number, { title, body });
     keepClaim = true;
-    await markPrReady(ctx.repo, claim.number);
-    ctx.log(`marked ${claim.url} ready`);
+    await outbox.do({ op: 'edit-pr', repo: ctx.repo, number: claim.number, title, body });
+    await outbox.do({ op: 'pr-ready', repo: ctx.repo, number: claim.number });
+    outbox.onCancel({ op: 'close-pr', repo: ctx.repo, number: claim.number, body: `Closing this draft: the fix for #${issue.number} was not approved.`, deleteBranch: true });
+    if (outbox.deferred) keepWorkspace = !!ctx.keepWorkspace;
+    ctx.log(outbox.deferred ? `pushed the fix to draft ${claim.url}; it is marked ready once approved` : `marked ${claim.url} ready`);
     return done('pr-opened', out.summary.slice(0, 1000), run, claim.url);
   } catch (e) {
     paused = isStopped(e);
@@ -228,6 +225,6 @@ export async function fixIssue(ctx: TaskContext, issue: IssueSummary): Promise<T
       await closePr(ctx.repo, claim.number, `Closing this draft: no verified fix for #${issue.number}.`, { deleteBranch: true })
         .catch((e) => ctx.log(`closing the claim failed: ${(e as Error).message}`));
     }
-    if (!paused) await wt.remove();
+    if (!paused && !keepWorkspace) await wt.remove();
   }
 }

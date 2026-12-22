@@ -5,7 +5,10 @@ import { DEFAULT_CONFIG, getConfigValue, loadConfig, redactConfig, saveConfig, s
 import { State } from './state.ts';
 import { ServerClient, ServerError } from './server.ts';
 import { makeProvider, providerBudgetError } from './providers/index.ts';
-import { Scheduler } from './scheduler.ts';
+import { Scheduler, type Runner } from './scheduler.ts';
+import { Pipeline } from './pipeline.ts';
+import { LocalBoard, RemoteBoard, type Board } from './board.ts';
+import { BOARD_COLUMNS, describeAction, type HumanDecision } from '@idlehand/shared';
 import { attachJson, attachPlain } from './ui/plain.ts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -187,7 +190,7 @@ program
 
 program
   .command('run')
-  .description('Spend the budget until it is spent: review PRs, then open issues, then hunt for bugs')
+  .description('Work the board until the budget or a limit is reached: new PRs, issues and codebase reviews become tickets that agents triage, prioritize, implement and review, and you approve before anything is published')
   .option('-b, --budget <budget>', "e.g. '$5', '10%', '3 tasks', '45m', 'remaining' (default from config)")
   .addOption(new Option('-p, --provider <name>', 'agent to use (default from config)').choices([...PROVIDERS]))
   .option('-r, --repo <owner/name...>', 'only these repos (otherwise: your selections + local repos)', (value: string, previous: string[] = []) => [...previous, repoName(value)])
@@ -201,6 +204,7 @@ program
   .option('--no-continuous', 'one pass through the current queue, then stop')
   .option('--dry-run', 'plan only, spend nothing')
   .option('--no-report', 'do not send run reports to the server')
+  .option('--direct', 'skip the board: publish each result to GitHub without waiting for your approval')
   .addHelpText('after', `
 Examples:
   idlehand run --dry-run --repo honojs/hono
@@ -216,8 +220,10 @@ The dashboard lists what is running on each repo. ↑↓ selects a task, enter s
 Claude dollar thresholds can overshoot during in-flight calls. Codex and the Cursor CLI have no dollar cap.
 A run keeps scanning until the budget is spent. Up to 4 tasks run at once (--jobs), each in its own worktree, including several tasks on the same repo. Free slots scan for more work immediately. With nothing new to start, the run scans again every 15 seconds. A dollar budget can overshoot by the tasks already running. It ignores author and does not wait between tasks. --no-continuous makes one pass and then stops. --once stops after one task.
 A run signs in to the GitHub CLI if needed. Dry runs do not need an agent CLI or change saved task records.
-Press Ctrl+C to stop when the queue is idle. An idle dollar budget does not end the run.`)
-  .action(async (opts: { budget?: string; provider?: string; repo?: string[]; only?: TaskKind[]; once?: boolean; jobs?: number; continuous?: boolean; dryRun?: boolean; report: boolean }) => {
+Press Ctrl+C to stop when the queue is idle. An idle dollar budget does not end the run.
+The board lives on the web service when you are logged in (idlehand login), otherwise on this machine (idlehand board). Nothing reaches GitHub until you approve a ticket in Your review; --direct skips the board and publishes as before.
+Every agent run is recorded with its cost. No agent starts past the daily or weekly limit set for the provider (default $3 a day, $20 a week).`)
+  .action(async (opts: { budget?: string; provider?: string; repo?: string[]; only?: TaskKind[]; once?: boolean; jobs?: number; continuous?: boolean; dryRun?: boolean; report: boolean; direct?: boolean }, cmd: Command) => {
     const cfg = loadConfig();
     let budget;
     try { budget = parseBudget(opts.budget ?? cfg.budget); } catch (e) { return fail((e as Error).message); }
@@ -240,7 +246,12 @@ Press Ctrl+C to stop when the queue is idle. An idle dollar budget does not end 
 
     const state = new State();
     const server = cfg.server.token && opts.report ? new ServerClient(cfg.server.url, cfg.server.token) : null;
-    const scheduler = new Scheduler({ repos: list, budget, cfg, provider, state, only, once: opts.once, jobs: opts.jobs, continuous: opts.continuous, dryRun: opts.dryRun, report: server ? (r) => server.report(r).then(() => {}) : undefined });
+    const report = server ? (r: Parameters<NonNullable<ConstructorParameters<typeof Scheduler>[0]['report']>>[0]) => server.report(r).then(() => {}) : undefined;
+    // On the board, --jobs only overrides the capacity setting when given explicitly.
+    const jobs = cmd.getOptionValueSource('jobs') === 'cli' ? opts.jobs : undefined;
+    const scheduler: Runner = opts.direct
+      ? new Scheduler({ repos: list, budget, cfg, provider, state, only, once: opts.once, jobs: opts.jobs, continuous: opts.continuous, dryRun: opts.dryRun, report })
+      : new Pipeline({ repos: list, budget, cfg, provider, state, board: openBoard(cfg, state), only, once: opts.once, jobs, continuous: opts.continuous, dryRun: opts.dryRun, report });
 
     const tui = process.stdin.isTTY && process.stdout.isTTY && !program.opts().plain && !wantsJson();
     let exitCode = 0;
@@ -294,6 +305,74 @@ program
     if (!recent.length) return console.log('no tasks yet — run `idlehand run`');
     console.log('\nrecent:');
     for (const t of recent) console.log(`  ${t.started_at.slice(0, 16).replace('T', ' ')}  ${t.outcome.padEnd(13)} ${t.kind.padEnd(16)} ${t.repo} ${t.target}${t.url ? `  ${t.url}` : ''}  ${formatCost(t.cost_usd, !!t.cost_estimated, !!t.cost_unknown)}`);
+  });
+
+
+function openBoard(cfg: ReturnType<typeof loadConfig>, state: State): Board {
+  return cfg.server.token ? new RemoteBoard(new ServerClient(cfg.server.url, cfg.server.token)) : new LocalBoard(state.db);
+}
+
+const boardCmd = program.command('board').description('The ticket board: on the web service when logged in, otherwise on this machine');
+boardCmd.command('list', { isDefault: true }).description('Show tickets by column').action(async () => {
+  const cfg = loadConfig();
+  const state = new State();
+  try {
+    const board = openBoard(cfg, state);
+    const tickets = await board.list();
+    if (wantsJson()) return out(tickets);
+    console.log(`board on ${board.where}${cfg.server.token ? ` · open ${cfg.server.url.replace(/\/+$/, '')}/board` : ''}`);
+    for (const col of BOARD_COLUMNS) {
+      const inCol = tickets.filter((t) => col.statuses.includes(t.status));
+      if (!inCol.length) continue;
+      console.log(`\n${col.title} (${inCol.length})`);
+      for (const t of inCol.slice(0, col.key === 'done' ? 10 : 50)) {
+        console.log(`  #${String(t.id).padEnd(4)} ${t.repo}  ${t.title}${t.status === 'approved' ? '  [publishing]' : t.status === 'canceled' ? '  [canceled]' : ''}  ${formatCost(t.costUsd, false)}`);
+        if (t.status === 'human_review') for (const a of t.actions) console.log(`         → ${describeAction(a)}`);
+      }
+    }
+  } finally {
+    state.close();
+  }
+});
+for (const [name, decision, help] of [
+  ['approve', 'approve', 'Approve a ticket in Your review; the next run publishes it'],
+  ['changes', 'changes', 'Send a ticket in Your review back to Todo with your comment'],
+  ['cancel', 'cancel', 'Cancel a ticket; the next run closes its draft reservation'],
+] as [string, HumanDecision, string][]) {
+  boardCmd.command(name).argument('<id>', 'ticket number').argument('[comment...]', 'your note on the ticket').description(help).action((id: string, words: string[] = []) => {
+    const cfg = loadConfig();
+    if (cfg.server.token) return fail(`your board is on the web service; decide there: ${cfg.server.url.replace(/\/+$/, '')}/board/tickets/${id}`);
+    const comment = words.join(' ').trim();
+    if (decision === 'changes' && !comment) return fail('say what to change, for example: idlehand board changes 12 add a regression test');
+    const state = new State();
+    try {
+      const t = new LocalBoard(state.db).decide(Number(id), decision, comment);
+      if (!t) return fail(`ticket #${id} is missing or not waiting for that decision`);
+      out(wantsJson() ? t : `#${t.id} → ${t.status}`);
+    } finally {
+      state.close();
+    }
+  });
+}
+boardCmd.command('settings').description('Show or change the local board settings: standing instructions, limits, capacity')
+  .option('--set <json>', 'merge JSON, e.g. \'{"limits":{"claude":{"dailyUsd":3,"weeklyUsd":20}},"instructions":{"triage":"Only bugs."}}\'')
+  .action((opts: { set?: string }) => {
+    const cfg = loadConfig();
+    if (cfg.server.token) return fail(`your board is on the web service; change settings there: ${cfg.server.url.replace(/\/+$/, '')}/settings`);
+    const state = new State();
+    try {
+      const store = new LocalBoard(state.db).store;
+      if (opts.set) {
+        let patch: Record<string, unknown>;
+        try { patch = JSON.parse(opts.set); } catch { return fail('--set expects JSON'); }
+        const cur = store.settings();
+        store.saveSettings({ ...cur, ...patch, instructions: { ...cur.instructions, ...(patch.instructions as object) }, limits: { ...cur.limits, ...(patch.limits as object) } });
+      }
+      const settings = store.settings();
+      out(wantsJson() ? settings : { ...settings, usage: (['claude', 'codex', 'cursor'] as const).map((p) => store.usage(p)) });
+    } finally {
+      state.close();
+    }
   });
 
 program.command('doctor').description('Check gh, the agent CLIs, and the server connection').action(async () => {
