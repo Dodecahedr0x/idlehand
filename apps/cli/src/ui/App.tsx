@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { Box, Text, useInput, useStdout } from 'ink';
 import Spinner from 'ink-spinner';
 import { formatBudget, formatCost, usdCap, type Budget, type BudgetUsage } from '@idlehand/shared';
-import type { Scheduler, SchedulerEvent } from '../scheduler.ts';
+import type { Runner as Scheduler, SchedulerEvent } from '../scheduler.ts';
 import { applyEvent, applyKey, emptyDash, hiddenCounts, rows, taskId, type DashTask } from './dashboard.ts';
 
 export interface AppProps {

@@ -15,7 +15,7 @@ export const Install: FC<{ me: Me | null }> = ({ me }) => (
     <div class="page-heading">
       <span class="eyebrow">On your own machine</span>
       <h1>Install your local runner.</h1>
-      <p class="lead">Build Idlehand from source, then connect it to your dashboard.</p>
+      <p class="lead">Build Idlehand from source, then connect it to your board.</p>
     </div>
     <section class="section panel" aria-labelledby="install-title">
       <h2 id="install-title">1. Check the prerequisites</h2>
@@ -27,7 +27,7 @@ export const Install: FC<{ me: Me | null }> = ({ me }) => (
       <div class="command"><pre><code>{INSTALL}</code></pre><button class="btn small" type="button" data-copy={INSTALL} aria-label="Copy installation commands">Copy</button></div>
       <p class="fine-print">The PATH command applies to this terminal session. Add <code>export PATH="$HOME/.local/bin:$PATH"</code> to your shell profile to make <code>idlehand</code> available in new terminals. If you already have the source, start with <code>bun install</code> in that checkout.</p>
       <h2>3. Connect and check your setup</h2>
-      <p><a href="/dashboard#setup-title">Return to your dashboard</a> for your server’s login command. After signing in, run <code>idlehand doctor</code>, then refresh the dashboard to confirm the connection.</p>
+      <p><a href="/board#setup-title">Return to your board</a> for your server’s login command. After signing in, run <code>idlehand doctor</code>, then refresh the board to confirm the connection.</p>
       <p>Preview the queue before your first contribution. Claude dollar budgets use an estimated spending threshold; in-flight calls can exceed it, so leave headroom. Codex and the Cursor CLI report estimated spending with no dollar cap and require a task, time, or remaining budget.</p>
     </section>
   </Layout>

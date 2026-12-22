@@ -26,6 +26,14 @@ export type SchedulerEvent =
   | { type: 'budget'; usage: BudgetUsage; verdict: BudgetVerdict }
   | { type: 'done'; reason: string; usage: BudgetUsage; reports: RunReport[] };
 
+/** What the run UIs listen to: the direct Scheduler or the board Pipeline. */
+export interface Runner {
+  on(event: 'event', listener: (e: SchedulerEvent) => void): unknown;
+  off(event: 'event', listener: (e: SchedulerEvent) => void): unknown;
+  stop(): void;
+  run(): Promise<{ reports: RunReport[]; usage: BudgetUsage; reason: string }>;
+}
+
 export interface SchedulerOptions {
   repos: string[];
   budget: Budget;
@@ -58,7 +66,8 @@ export const PRIORITY: TaskKind[] = ['review-pr', 'fix-issue', 'review-codebase'
 const ISSUE_BOOST = ['bug', 'good first issue', 'good-first-issue', 'help wanted', 'help-wanted', 'regression', 'crash'];
 
 /** Pure: turn scans into an ordered candidate list. Exported for tests. */
-export function planCandidates(scans: RepoScan[], opts: { login: string; cfg: Config; state: State; only?: TaskKind[]; now?: Date; continuous?: boolean }): Candidate[] {
+/** `all` lists issues and codebase reviews even while pull requests wait to be merged or closed (the board orders them instead). */
+export function planCandidates(scans: RepoScan[], opts: { login: string; cfg: Config; state: State; only?: TaskKind[]; now?: Date; continuous?: boolean; all?: boolean }): Candidate[] {
   const { login, cfg, state } = opts;
   const now = opts.now ?? new Date();
   const want = (k: TaskKind) => !opts.only || opts.only.includes(k);
@@ -118,7 +127,7 @@ export function planCandidates(scans: RepoScan[], opts: { login: string; cfg: Co
     out.push(...prs);
   }
 
-  if (disposing) return out;
+  if (disposing && !opts.all) return out;
 
   if (want('fix-issue')) {
     const issues: (Candidate & { score: number })[] = [];

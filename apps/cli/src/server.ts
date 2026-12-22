@@ -1,5 +1,5 @@
 /** Client for the Idlehand web service (apps/server). */
-import type { CliGitHubLogin, DeviceCodePoll, DeviceCodeStart, Me, RunReport, SelectedRepo, StoredRunReport } from '@idlehand/shared';
+import type { AgentRunRecord, BoardSettings, CliGitHubLogin, DeviceCodePoll, DeviceCodeStart, Me, NewTicket, Provider, RunReport, SelectedRepo, StoredAgentRun, StoredRunReport, Ticket, TicketNote, TicketPatch, TicketStatus, UsageSummary } from '@idlehand/shared';
 
 export class ServerError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -34,4 +34,13 @@ export class ServerClient {
   me() { return this.req<Me>('GET', '/api/cli/me'); }
   repos() { return this.req<SelectedRepo[]>('GET', '/api/cli/repos'); }
   report(r: RunReport) { return this.req<StoredRunReport>('POST', '/api/cli/runs', r); }
+
+  /* ---- board ---- */
+  tickets(statuses?: TicketStatus[]) { return this.req<Ticket[]>('GET', `/api/cli/tickets${statuses?.length ? `?status=${statuses.join(',')}` : ''}`); }
+  ticketKeys(repos: string[]) { return this.req<string[]>('GET', `/api/cli/tickets/keys?${repos.map((r) => `repo=${encodeURIComponent(r)}`).join('&')}`); }
+  createTickets(tickets: NewTicket[]) { return this.req<Ticket[]>('POST', '/api/cli/tickets', { tickets }); }
+  updateTicket(id: number, body: { patch: TicketPatch; note?: Omit<TicketNote, 'at'>; expect?: TicketStatus | TicketStatus[] }) { return this.req<Ticket>('PATCH', `/api/cli/tickets/${id}`, body); }
+  boardSettings() { return this.req<BoardSettings>('GET', '/api/cli/settings'); }
+  usage(provider: Provider) { return this.req<UsageSummary>('GET', `/api/cli/usage/${provider}`); }
+  recordAgentRun(run: AgentRunRecord) { return this.req<StoredAgentRun>('POST', '/api/cli/agent-runs', run); }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach } from 'bun:test';
-import type { DeviceCodePoll, DeviceCodeStart, PopularRepo, RunReport, SelectedRepo, StoredRunReport } from '@idlehand/shared';
+import type { BoardSettings, DeviceCodePoll, DeviceCodeStart, NewTicket, PopularRepo, RunReport, SelectedRepo, StoredAgentRun, StoredRunReport, Ticket, UsageSummary } from '@idlehand/shared';
 import { createApp } from './app.ts';
 import { Store, type RepoInput } from './db.ts';
 import { GitHubError, type GitHubClient, type GitHubUser } from './github.ts';
@@ -44,10 +44,10 @@ class FakeGitHub implements GitHubClient {
   async listPublicReposFor(_login: string, page: number) {
     return page === 1 ? REPOS.slice(0, 1) : [];
   }
-  async getRepo(owner: string, name: string) {
+  async getRepo(owner: string, name: string, _token?: string | null) {
     return REPOS.find((r) => r.owner === owner && r.name === name) ?? null;
   }
-  async searchRepos(q: string) {
+  async searchRepos(q: string, _token?: string | null) {
     return REPOS.filter((r) => `${r.owner}/${r.name}`.includes(q));
   }
 }
@@ -96,7 +96,7 @@ describe('auth basics', () => {
     const devApp = createApp({ config: { ...config, devLogin: true }, store, github: new FakeGitHub() });
     const res = await devApp.request('http://localhost/auth/dev?login=octocat', { redirect: 'manual' });
     expect(res.status).toBe(302);
-    expect(res.headers.get('location')).toBe('/dashboard');
+    expect(res.headers.get('location')).toBe('/board');
     expect(res.headers.get('set-cookie')).toContain(SESSION_COOKIE);
   });
   test('dev login is refused on an https BASE_URL even when enabled', async () => {
@@ -120,9 +120,12 @@ describe('auth basics', () => {
     });
     expect(res.status).toBe(403);
   });
-  test('/dashboard redirects anonymous users', async () => {
-    const res = await app.request('http://localhost/dashboard', { redirect: 'manual' });
-    expect(res.status).toBe(302);
+  test('signed-in pages redirect anonymous users to sign-in', async () => {
+    for (const path of ['/board', '/repos', '/settings', '/board/tickets/1']) {
+      const res = await app.request(`http://localhost${path}`, { redirect: 'manual' });
+      expect(res.status).toBe(302);
+      expect(res.headers.get('location')).toBe(`/login?next=${encodeURIComponent(path)}`);
+    }
   });
   test('/healthz', async () => {
     expect(await (await req('/healthz')).json()).toEqual({ ok: true });
@@ -226,7 +229,7 @@ describe('selections and popular', () => {
     const headers = { cookie: alice };
     const mine = (await (await local.request('http://localhost/api/me/repos', { headers })).json()) as SelectedRepo[];
     expect(mine.map((r) => r.fullName)).toEqual(['other/lib']);
-    const html = await (await local.request('http://localhost/dashboard', { headers })).text();
+    const html = await (await local.request('http://localhost/repos', { headers })).text();
     expect(html).toContain('other/lib');
     expect(html).not.toContain('GitHub repositories are unavailable');
     const found = (await (await local.request('http://localhost/api/repos/search?q=lib', { headers })).json()) as SelectedRepo[];
@@ -363,8 +366,8 @@ describe('CLI device flow + bearer API', () => {
     res = await req('/api/cli/runs', { bearer: poll.token });
     expect((await res.json() as StoredRunReport[]).some((r) => r.costUnknown === true)).toBe(true);
 
-    // reports show up on the dashboard under the repo
-    res = await req('/dashboard', { cookie: alice });
+    // reports show up on the Repos page under the repo
+    res = await req('/repos', { cookie: alice });
     const html = await res.text();
     expect(html).toContain('acme/rocket');
     expect(html).toContain('Reviewed');
@@ -502,7 +505,7 @@ describe('pages', () => {
       costUsd: 9.87,
     });
 
-    const aliceHtml = await (await req('/dashboard', { cookie: alice })).text();
+    const aliceHtml = await (await req('/repos', { cookie: alice })).text();
     expect(aliceHtml).toContain('alice-own-account-summary-xyz');
     expect(aliceHtml).toContain('https://github.com/acme/rocket/pull/1111');
     expect(aliceHtml).toContain('$1.23');
@@ -510,7 +513,7 @@ describe('pages', () => {
     expect(aliceHtml).not.toContain('https://github.com/acme/rocket/issues/9999');
     expect(aliceHtml).not.toContain('$9.87');
 
-    const bobHtml = await (await req('/dashboard', { cookie: bob })).text();
+    const bobHtml = await (await req('/repos', { cookie: bob })).text();
     expect(bobHtml).toContain('bob-other-account-summary-xyz');
     expect(bobHtml).toContain('https://github.com/acme/rocket/issues/9999');
     expect(bobHtml).toContain('$9.87');
@@ -565,7 +568,7 @@ describe('pages', () => {
 });
 
 describe('first contribution setup', () => {
-  test('installation is available before sign-in and dashboard provides runnable first steps', async () => {
+  test('installation is available before sign-in and the board provides runnable first steps', async () => {
     const install = await req('/install');
     expect(install.status).toBe(200);
     const guide = await install.text();
@@ -575,7 +578,7 @@ describe('first contribution setup', () => {
     expect(guide).toContain('gh auth login');
     expect(guide).toContain('shell profile');
     expect(await (await req('/')).text()).toContain('href="/install"');
-    const dashboard = await (await req('/dashboard', { cookie: await cookieFor(1) })).text();
+    const dashboard = await (await req('/board', { cookie: await cookieFor(1) })).text();
     expect(dashboard).toContain('href="/install"');
     expect(dashboard).toContain('idlehand login --server http://localhost:8787');
     expect(dashboard).toContain('GitHub CLI already signed in');
@@ -585,20 +588,24 @@ describe('first contribution setup', () => {
     expect(dashboard).toContain("idlehand run --provider cursor --budget &#39;1 task&#39; --once");
     expect(dashboard).toContain('no dollar cap');
     expect(dashboard).toContain('CLI not connected yet');
-    expect(dashboard).toContain('<details class="setup panel" id="setup-title">');
-    expect(dashboard).not.toContain('<details class="setup panel" id="setup-title" open');
+    // Open on an empty board until a CLI connects, collapsed once the board has tickets.
+    expect(dashboard).toContain('<details class="setup panel" id="setup-title" open');
+    store.tickets(1).create({ repo: 'acme/rocket', source: 'fix-issue', sourceKey: 'issue:1', sourceUrl: null, title: 'A ticket', description: '', payload: null });
+    const withTickets = await (await req('/board', { cookie: await cookieFor(1) })).text();
+    expect(withTickets).toContain('<details class="setup panel" id="setup-title">');
+    expect(withTickets).toContain('CLI not connected yet');
   });
 
   test('connection requires actual token use and never leaks another account or stale approval', async () => {
     const alice = await cookieFor(1);
-    const dashboard = async () => (await req('/dashboard', { cookie: alice })).text();
+    const dashboard = async () => (await req('/board', { cookie: alice })).text();
     const pending = store.createDeviceCode(60000);
     expect(await dashboard()).toContain('CLI not connected yet');
     const token = store.approveDeviceCode(pending.device_code, 1, 'test');
     expect(await dashboard()).toContain('CLI not connected yet');
     await req('/api/cli/me', { bearer: token });
     expect(await dashboard()).toContain('CLI connected');
-    expect(await (await req('/dashboard', { cookie: await cookieFor(2) })).text()).toContain('CLI not connected yet');
+    expect(await (await req('/board', { cookie: await cookieFor(2) })).text()).toContain('CLI not connected yet');
 
     store.db.query('DELETE FROM cli_tokens WHERE token = ?').run(token);
     expect((await req('/api/cli/me', { bearer: token })).status).toBe(401);
@@ -612,7 +619,7 @@ describe('first contribution setup', () => {
 
   test('task failures and empty results are distinguished from a completed contribution', async () => {
     const alice = await cookieFor(1);
-    const dashboard = async () => (await req('/dashboard', { cookie: alice })).text();
+    const dashboard = async () => (await req('/board', { cookie: alice })).text();
     const report: RunReport = {
       repo: { owner: 'acme', name: 'rocket', fullName: 'acme/rocket' },
       kind: 'fix-issue', provider: 'claude', outcome: 'failed', url: null,
@@ -684,11 +691,11 @@ describe('sign-in recovery', () => {
 
   test('redirects stay on this site, including browser-normalized backslashes', async () => {
     for (const value of ['https://example.com', '//example.com', '/\\example.com', '/ /example.com', '/\n/example.com', '']) {
-      expect(safeNext(value)).toBe('/dashboard');
+      expect(safeNext(value)).toBe('/board');
     }
-    expect(safeNext('/dashboard?page=2#your-repos')).toBe('/dashboard?page=2#your-repos');
-    const res = await req('/dashboard?page=2');
-    expect(res.headers.get('location')).toBe('/login?next=%2Fdashboard%3Fpage%3D2');
+    expect(safeNext('/repos?page=2#your-repos')).toBe('/repos?page=2#your-repos');
+    const res = await req('/repos?page=2');
+    expect(res.headers.get('location')).toBe('/login?next=%2Frepos%3Fpage%3D2');
     const html = await (await req('/login?next=%2Fcli%2Fapprove%3Fcode%3DABCD-EFGH')).text();
     expect(html).toContain('After sign-in');
     expect(html).toContain('/auth/github?next=%2Fcli%2Fapprove%3Fcode%3DABCD-EFGH');
@@ -711,5 +718,207 @@ describe('sign-in recovery', () => {
     const code = store.createDeviceCode(-1000);
     const expired = await (await req(`/cli/approve?code=${code.user_code}`, { cookie })).text();
     expect(expired).toContain('This code has expired.');
+  });
+});
+
+describe('ticket board', () => {
+  const tokenFor = (userId: number) => store.approveDeviceCode(store.createDeviceCode(60_000).device_code, userId, 'cli');
+  const issue = (n: number, extra: Partial<NewTicket> = {}): NewTicket => ({
+    repo: 'acme/rocket', source: 'fix-issue', sourceKey: `issue:${n}`, sourceUrl: `https://github.com/acme/rocket/issues/${n}`,
+    title: `Crash ${n}`, description: 'It crashes', payload: { number: n }, ...extra,
+  });
+  const form = (fields: Record<string, string>, cookie: string, origin?: string) => app.request(`http://localhost${fields.__path}`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { cookie, 'content-type': 'application/x-www-form-urlencoded', ...(origin ? { origin } : {}) },
+    body: new URLSearchParams(Object.entries(fields).filter(([k]) => k !== '__path')).toString(),
+  });
+
+  test('the CLI creates, lists, and patches tickets', async () => {
+    const bearer = tokenFor(1);
+    let res = await req('/api/cli/tickets', { method: 'POST', bearer, json: { tickets: [issue(1), issue(2, { source: 'review-pr', sourceKey: 'pr:2' })] } });
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as Ticket[];
+    expect(created.map((t) => [t.sourceKey, t.status])).toEqual([['issue:1', 'backlog'], ['pr:2', 'backlog']]);
+
+    // Only new tickets come back.
+    res = await req('/api/cli/tickets', { method: 'POST', bearer, json: { tickets: [issue(1), issue(3)] } });
+    expect(((await res.json()) as Ticket[]).map((t) => t.sourceKey)).toEqual(['issue:3']);
+
+    expect(await (await req('/api/cli/tickets/keys?repo=acme/rocket&repo=acme/anvil', { bearer })).json()).toHaveLength(3);
+    expect((await req('/api/cli/tickets', { method: 'POST', bearer, json: { tickets: [{ ...issue(9), sourceUrl: 'javascript:alert(1)' }] } })).status).toBe(400);
+    expect((await req('/api/cli/tickets', { method: 'POST', bearer, json: { tickets: [{ ...issue(9), repo: 'nope' }] } })).status).toBe(400);
+    expect((await req('/api/cli/tickets', { method: 'POST', bearer, json: { tickets: Array.from({ length: 201 }, (_, i) => issue(100 + i)) } })).status).toBe(400);
+
+    const id = created[0]!.id;
+    res = await req(`/api/cli/tickets/${id}`, { method: 'PATCH', bearer, json: { patch: { status: 'todo', priority: 2, title: 'Crash on empty input' }, note: { author: 'triage', text: 'Accepted.' }, expect: 'backlog', addCost: 0.05 } });
+    expect(res.status).toBe(200);
+    const patched = (await res.json()) as Ticket;
+    expect(patched).toMatchObject({ status: 'todo', priority: 2, title: 'Crash on empty input', costUsd: 0.05 });
+    expect(patched.notes.at(-1)).toMatchObject({ author: 'triage', text: 'Accepted.' });
+
+    res = await req('/api/cli/tickets?status=todo,review', { bearer });
+    expect(((await res.json()) as Ticket[]).map((t) => t.id)).toEqual([id]);
+    expect(((await (await req('/api/cli/tickets', { bearer })).json()) as Ticket[])).toHaveLength(3);
+    expect((await req('/api/cli/tickets?status=nope', { bearer })).status).toBe(400);
+    expect((await req('/api/cli/tickets')).status).toBe(401);
+
+    expect((await req('/api/cli/tickets/99999', { method: 'PATCH', bearer, json: { patch: { priority: 1 } } })).status).toBe(404);
+    expect((await req(`/api/cli/tickets/${id}`, { method: 'PATCH', bearer, json: { patch: { costUsd: 0 } } })).status).toBe(400);
+    expect((await req(`/api/cli/tickets/${id}`, { method: 'PATCH', bearer, json: { patch: { status: 'nope' } } })).status).toBe(400);
+    expect((await req(`/api/cli/tickets/${id}`, { method: 'PATCH', bearer, json: { patch: {}, note: { author: 'human', text: 'Approved by me' } } })).status).toBe(400);
+    expect((await req(`/api/cli/tickets/${id}`, { method: 'PATCH', bearer, json: { patch: { result: { summary: 'x', url: 'javascript:alert(1)' } } } })).status).toBe(400);
+  });
+
+  test('the CLI cannot approve, and a stale expect is a conflict', async () => {
+    const bearer = tokenFor(1);
+    const t = store.tickets(1).create(issue(1))!;
+    store.tickets(1).update(t.id, { status: 'review' });
+    let res = await req(`/api/cli/tickets/${t.id}`, { method: 'PATCH', bearer, json: { patch: { status: 'approved' } } });
+    expect(res.status).toBe(400);
+    expect(store.tickets(1).get(t.id)!.status).toBe('review');
+
+    res = await req(`/api/cli/tickets/${t.id}`, { method: 'PATCH', bearer, json: { patch: { status: 'human_review' }, expect: ['todo', 'in_progress'] } });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain('review');
+    expect(store.tickets(1).get(t.id)!.status).toBe('review');
+  });
+
+  test('a person approves or requests changes from the ticket page', async () => {
+    const alice = await cookieFor(1);
+    const tickets = store.tickets(1);
+    const a = tickets.create(issue(1, { description: '<script>alert("x")</script>' }))!;
+    tickets.update(a.id, { status: 'human_review', actions: [{ op: 'comment', repo: 'acme/rocket', number: 1, body: 'Fixed in <b>#2</b>' }, { op: 'pr-ready', repo: 'acme/rocket', number: 2 }] });
+
+    let html = await (await req(`/board/tickets/${a.id}`, { cookie: alice })).text();
+    expect(html).toContain('Approve and publish');
+    expect(html).toContain('Request changes');
+    expect(html).toContain('Comment on #1');
+    expect(html).toContain('Mark pull request #2 ready for review');
+    expect(html).toContain('Fixed in &lt;b&gt;#2&lt;/b&gt;');
+    expect(html).not.toContain('<script>alert');
+
+    let res = await form({ __path: `/board/tickets/${a.id}/decide`, decision: 'approve' }, alice, 'https://evil.example');
+    expect(res.status).toBe(403);
+    res = await form({ __path: `/board/tickets/${a.id}/decide`, decision: 'approve' }, alice);
+    expect(res.status).toBe(303);
+    expect(res.headers.get('location')).toBe(`/board/tickets/${a.id}?done=approve`);
+    expect(tickets.get(a.id)!.status).toBe('approved');
+    html = await (await req('/board', { cookie: alice })).text();
+    expect(html).toContain('Publishing…');
+
+    const b = tickets.create(issue(2))!;
+    tickets.update(b.id, { status: 'human_review', actions: [{ op: 'pr-ready', repo: 'acme/rocket', number: 3 }] });
+    expect((await form({ __path: `/board/tickets/${b.id}/decide`, decision: 'changes', comment: '' }, alice)).status).toBe(400);
+    res = await form({ __path: `/board/tickets/${b.id}/decide`, decision: 'changes', comment: 'Add a regression test first.' }, alice);
+    expect(res.status).toBe(303);
+    const back = tickets.get(b.id)!;
+    expect(back.status).toBe('todo');
+    expect(back.actions).toEqual([]);
+    expect(back.notes.at(-1)).toMatchObject({ author: 'human' });
+    expect(back.notes.at(-1)!.text).toContain('Add a regression test first.');
+    html = await (await req(`/board/tickets/${b.id}`, { cookie: alice })).text();
+    expect(html).toContain('Add a regression test first.');
+    expect(html).not.toContain('Approve and publish');
+    expect(html).toContain('Cancel ticket');
+
+    res = await form({ __path: `/board/tickets/${b.id}/decide`, decision: 'cancel' }, alice);
+    expect(tickets.get(b.id)!.status).toBe('canceled');
+    // A decision that no longer applies changes nothing.
+    res = await form({ __path: `/board/tickets/${b.id}/decide`, decision: 'approve' }, alice);
+    expect(res.headers.get('location')).toBe(`/board/tickets/${b.id}?done=stale`);
+    expect(tickets.get(b.id)!.status).toBe('canceled');
+  });
+
+  test('another account cannot see or decide a ticket', async () => {
+    const t = store.tickets(1).create(issue(1, { title: 'alice-private-ticket' }))!;
+    store.tickets(1).update(t.id, { status: 'human_review' });
+    const bob = await cookieFor(2);
+    expect((await req(`/board/tickets/${t.id}`, { cookie: bob })).status).toBe(404);
+    expect((await form({ __path: `/board/tickets/${t.id}/decide`, decision: 'approve' }, bob)).status).toBe(404);
+    expect(store.tickets(1).get(t.id)!.status).toBe('human_review');
+    expect(await (await req('/board', { cookie: bob })).text()).not.toContain('alice-private-ticket');
+    expect((await req(`/api/cli/tickets/${t.id}`, { method: 'PATCH', bearer: tokenFor(2), json: { patch: { status: 'canceled' } } })).status).toBe(404);
+    expect((await req('/api/cli/agent-runs', { method: 'POST', bearer: tokenFor(2), json: { ticketId: t.id, role: 'implementer', provider: 'claude', repo: null, costUsd: 1, costEstimated: false, costUnknown: false, durationMs: 1 } })).status).toBe(400);
+    expect(await (await req('/board', { cookie: await cookieFor(1) })).text()).toContain('alice-private-ticket');
+  });
+
+  test('settings round-trip from the form to the CLI', async () => {
+    const alice = await cookieFor(1);
+    const res = await form({
+      __path: '/settings',
+      'instructions.triage': 'Skip dependency bumps.',
+      'instructions.reviewer': 'Insist on a test.',
+      'limits.claude.daily': '5',
+      'limits.claude.weekly': '',
+      'limits.codex.daily': '1.5',
+      'limits.codex.weekly': '10',
+      'limits.cursor.daily': 'abc',
+      'limits.cursor.weekly': '20',
+      capacity: '12',
+    }, alice);
+    expect(res.status).toBe(303);
+    expect(res.headers.get('location')).toBe('/settings?saved=1');
+    const settings = (await (await req('/api/cli/settings', { bearer: tokenFor(1) })).json()) as BoardSettings;
+    expect(settings.instructions).toMatchObject({ triage: 'Skip dependency bumps.', reviewer: 'Insist on a test.', implementer: '' });
+    expect(settings.limits).toEqual({ claude: { dailyUsd: 5, weeklyUsd: null }, codex: { dailyUsd: 1.5, weeklyUsd: 10 }, cursor: { dailyUsd: 3, weeklyUsd: 20 } });
+    expect(settings.capacity).toBe(8);
+    const html = await (await req('/settings?saved=1', { cookie: alice })).text();
+    expect(html).toContain('Settings saved');
+    expect(html).toContain('Skip dependency bumps.');
+    expect(html).toContain('Codex and Cursor report tokens');
+    // Bob still has the defaults.
+    expect(((await (await req('/api/cli/settings', { bearer: tokenFor(2) })).json()) as BoardSettings).limits.claude).toEqual({ dailyUsd: 3, weeklyUsd: 20 });
+  });
+
+  test('agent runs count toward usage and show on the board and settings', async () => {
+    const bearer = tokenFor(1);
+    const t = store.tickets(1).create(issue(1))!;
+    const run = { ticketId: t.id, role: 'implementer', provider: 'claude', repo: 'acme/rocket', costUsd: 0.42, costEstimated: false, costUnknown: false, durationMs: 1000 };
+    let res = await req('/api/cli/agent-runs', { method: 'POST', bearer, json: run });
+    expect(res.status).toBe(201);
+    expect((await res.json()) as StoredAgentRun).toMatchObject({ ticketId: t.id, role: 'implementer', costUsd: 0.42 });
+    expect((await req('/api/cli/agent-runs', { method: 'POST', bearer, json: { ...run, ticketId: null, role: 'triage', costUsd: 0.1 } })).status).toBe(201);
+    expect((await req('/api/cli/agent-runs', { method: 'POST', bearer, json: { ...run, role: 'boss' } })).status).toBe(400);
+    expect((await req('/api/cli/agent-runs', { method: 'POST', bearer, json: { ...run, costUsd: -1 } })).status).toBe(400);
+
+    const usage = (await (await req('/api/cli/usage/claude', { bearer })).json()) as UsageSummary;
+    expect(usage).toMatchObject({ provider: 'claude', runs: 2 });
+    expect(usage.dayUsd).toBeCloseTo(0.52);
+    expect(((await (await req('/api/cli/usage/codex', { bearer })).json()) as UsageSummary).runs).toBe(0);
+    expect((await req('/api/cli/usage/gpt', { bearer })).status).toBe(400);
+    expect(store.tickets(1).get(t.id)!.costUsd).toBeCloseTo(0.42);
+
+    const alice = await cookieFor(1);
+    const board = await (await req('/board', { cookie: alice })).text();
+    expect(board).toContain('Claude');
+    expect(board).toContain('$0.52');
+    expect(board).toContain('of $3 today');
+    expect(board).toContain('of $20 this week');
+    const settings = await (await req('/settings', { cookie: alice })).text();
+    expect(settings).toContain(`href="/board/tickets/${t.id}"`);
+    expect(settings).toContain('Implementer');
+  });
+
+  test('/dashboard redirects to the board and the nav is Board, Repos, Settings', async () => {
+    const res = await req('/dashboard', { redirect: 'manual' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/board');
+    const html = await (await req('/board', { cookie: await cookieFor(1) })).text();
+    const nav = html.slice(html.indexOf('<nav aria-label="Main navigation">'), html.indexOf('</nav>'));
+    expect([...nav.matchAll(/<a href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].map((m) => [m[1], m[2]])).toEqual([['/board', 'Board'], ['/repos', 'Repos'], ['/settings', 'Settings']]);
+    expect(nav).toContain('<a href="/board" aria-current="page">Board</a>');
+    expect(nav).not.toContain('/popular');
+    expect(html).toContain('No tickets yet.');
+    expect(html).toContain('idlehand run');
+    const anon = await (await req('/')).text();
+    const anonNav = anon.slice(anon.indexOf('<nav aria-label="Main navigation">'), anon.indexOf('</nav>'));
+    expect(anonNav).toContain('Explore');
+    expect(anonNav).toContain('Sign in with GitHub');
+    expect(anonNav).not.toContain('/board');
+    for (const t of [issue(1), issue(2), issue(3), issue(4)]) store.tickets(1).create(t);
+    const board = await (await req('/board', { cookie: await cookieFor(1) })).text();
+    for (const col of ['Backlog', 'Todo', 'In progress', 'Agent review', 'Your review', 'Done']) expect(board).toContain(col);
+    expect(board).toContain('href="/board/tickets/1"');
   });
 });

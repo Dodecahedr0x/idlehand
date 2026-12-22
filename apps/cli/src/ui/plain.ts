@@ -1,6 +1,6 @@
 /** Non-interactive renderers for the scheduler: human-readable lines or JSONL. */
 import { formatBudget, formatCost, type Budget } from '@idlehand/shared';
-import type { Scheduler, SchedulerEvent } from '../scheduler.ts';
+import type { Runner as Scheduler, SchedulerEvent } from '../scheduler.ts';
 
 const ICON: Record<string, string> = {
   reviewed: '✓', merged: '✓', 'pr-opened': '✓', 'issues-filed': '✓', 'nothing-found': '·', unverified: '✗', failed: '!',

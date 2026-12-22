@@ -11,7 +11,7 @@ export const Landing: FC<{ me: Me | null; popular: PopularRepo[] }> = ({ me, pop
         <h1>Good code.<br />From idle time.</h1>
         <p class="lead">Put your leftover Claude Code, Codex, or Cursor CLI credits to work on open source. Pick a repository, set a budget, and let your local runner lend a hand.</p>
         <div class="actions">
-          <a class="btn primary" href={me ? '/dashboard' : '/login'}>{me ? 'Open dashboard' : 'Get started with GitHub'} <span aria-hidden="true">↗</span></a>
+          <a class="btn primary" href={me ? '/board' : '/login'}>{me ? 'Open your board' : 'Get started with GitHub'} <span aria-hidden="true">↗</span></a>
           <a class="text-link" href="#how-it-works">How it works <span aria-hidden="true">↓</span></a>
         </div>
         <p class="fine-print">Uses your existing agent subscription. You choose what to spend.</p>

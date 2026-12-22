@@ -18,9 +18,9 @@ export const CliApprove: FC<{ me: Me; userCode: string; status: string }> = ({ m
           <button class="btn danger" type="submit" name="decision" value="deny">Deny access</button>
         </form>
       </> : status === 'approved' ? <>
-        <h1>Your CLI is connected.</h1><p class="lead">Return to your terminal to finish signing in. It will pick up the connection automatically.</p><a class="btn" href="/dashboard">Back to dashboard →</a>
+        <h1>Your CLI is connected.</h1><p class="lead">Return to your terminal to finish signing in. It will pick up the connection automatically.</p><a class="btn" href="/board">Back to your board →</a>
       </> : status === 'denied' ? <>
-        <h1>Access denied.</h1><p class="lead">This login was not connected. To try again, run <code>idlehand login</code> in your terminal for a new code.</p><a class="btn" href="/dashboard">Back to dashboard →</a>
+        <h1>Access denied.</h1><p class="lead">This login was not connected. To try again, run <code>idlehand login</code> in your terminal for a new code.</p><a class="btn" href="/board">Back to your board →</a>
       </> : <>
         <h1>{!userCode ? 'Connect your terminal.' : status === 'expired' ? 'This code has expired.' : 'We couldn’t find that code.'}</h1>
         <p class="lead">{!userCode ? 'Enter the code shown by idlehand login on your machine.' : 'Check the code, or run idlehand login again to get a fresh one. Codes expire after 15 minutes.'}</p>
